@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+ <meta charset="utf-8">
+ <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'">
+ <meta name="viewport" content="width=device-width,initial-scale=1">
+ <title>工作区终端</title>
+ <link rel="stylesheet" href="../node_modules/@xterm/xterm/css/xterm.css">
+ <link rel="stylesheet" href="./detached-terminal.css">
+</head>
+<body>
+ <header><strong>工作区终端</strong><span id="status" role="status">正在启动终端…</span></header>
+ <main id="terminal" aria-label="交互式终端"></main>
+ <script src="../node_modules/@xterm/xterm/lib/xterm.js"></script>
+ <script src="../node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
+ <script src="./detached-terminal.js"></script>
+</body>
+</html>

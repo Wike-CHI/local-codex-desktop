@@ -1,0 +1,11 @@
+Local Codex Desktop
+
+This distribution includes a source snapshot of MAX-Agent, a task-centric
+agent scheduler kernel originally published at:
+https://github.com/Wike-CHI/max-agent
+
+MAX-Agent and its dependencies may include materials with their own copyright
+and license notices. Retain applicable notices when redistributing them. The
+project's Apache-2.0 license does not replace third-party dependency licenses.
+Model weights, local runtimes, user data, and third-party plugins are not
+included merely by reference and must be obtained under their own terms.

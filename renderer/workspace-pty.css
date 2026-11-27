@@ -1,0 +1,5 @@
+.workspace-pty { margin: 12px 0; }
+.workspace-pty summary { cursor: pointer; }
+.workspace-pty-screen { height: 260px; padding: 8px; background: #101714; }
+.workspace-pty-screen[hidden] { display: none; }
+.workspace-pty .xterm { height: 100%; }

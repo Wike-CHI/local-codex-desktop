@@ -1,0 +1,21 @@
+'use strict';
+const fs=require('node:fs');
+const path=require('node:path');
+const {DatabaseSync}=require('node:sqlite');
+const MAX_BYTES=32*1024*1024;
+function checkId(id){if(typeof id!=='string'||!id.trim()||id.length>128||/[\x00-\x1f]/.test(id))throw new Error('会话 ID 无效');}
+function serialize(value,label){let text;try{text=JSON.stringify(value);}catch{throw new Error(`${label}不可序列化`);}if(typeof text!=='string'||Buffer.byteLength(text)>MAX_BYTES)throw new Error(`${label}不可序列化或过大`);return text;}
+function validateSnapshot(id,session,checkpoint){checkId(id);if(!session||typeof session!=='object'||Array.isArray(session)||session.id!==id)throw new Error('会话快照无效');if(checkpoint!==null&&(!checkpoint||typeof checkpoint!=='object'||Array.isArray(checkpoint)))throw new Error('checkpoint 必须是对象或 null');return {session:serialize(session,'会话'),checkpoint:serialize(checkpoint,'checkpoint')};}
+function parse(text,label){try{return JSON.parse(text);}catch{throw new Error(`${label}数据损坏`);}}
+class CheckpointStore{
+ constructor(dir){fs.mkdirSync(dir,{recursive:true});this.file=path.join(dir,'sessions.sqlite3');this.db=new DatabaseSync(this.file);try{this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS session_checkpoint (id TEXT PRIMARY KEY, session_json TEXT NOT NULL CHECK(json_valid(session_json)), checkpoint_json TEXT NOT NULL CHECK(json_valid(checkpoint_json)), revision INTEGER NOT NULL CHECK(revision > 0)); CREATE TABLE IF NOT EXISTS checkpoint_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);');}catch(error){this.db.close();throw new Error(`会话数据库无法打开：${error.message}`);}}
+ _tx(fn){this.db.exec('BEGIN IMMEDIATE');try{const r=fn();this.db.exec('COMMIT');return r;}catch(e){try{this.db.exec('ROLLBACK');}catch{}throw e;}}
+ isMigrated(){return !!this.db.prepare('SELECT value FROM checkpoint_meta WHERE key=?').get('legacy_imported');}
+ importLegacy(sessions){if(!Array.isArray(sessions))throw new Error('历史会话数据无效');const ids=new Set();const rows=sessions.map(session=>{const id=session?.id;const encoded=validateSnapshot(id,session,null);if(ids.has(id))throw new Error('历史会话 ID 重复');ids.add(id);return {id,...encoded};});return this._tx(()=>{if(this.isMigrated())return false;if(this.db.prepare('SELECT 1 FROM session_checkpoint LIMIT 1').get())throw new Error('会话数据库非空，无法导入历史数据');const insert=this.db.prepare('INSERT INTO session_checkpoint(id, session_json, checkpoint_json, revision) VALUES(?,?,?,1)');for(const row of rows)insert.run(row.id,row.session,row.checkpoint);this.db.prepare('INSERT INTO checkpoint_meta(key,value) VALUES(?,?)').run('legacy_imported','1');return true;});}
+ load(id){checkId(id);const row=this.db.prepare('SELECT session_json,checkpoint_json,revision FROM session_checkpoint WHERE id=?').get(id);if(!row)return null;const session=parse(row.session_json,'会话'),checkpoint=parse(row.checkpoint_json,'checkpoint');validateSnapshot(id,session,checkpoint);return {session,checkpoint,revision:Number(row.revision)};}
+ list(){return this.db.prepare('SELECT id,session_json,checkpoint_json,revision FROM session_checkpoint ORDER BY rowid').all().map(row=>{const session=parse(row.session_json,'会话'),checkpoint=parse(row.checkpoint_json,'checkpoint');validateSnapshot(row.id,session,checkpoint);return {session,checkpoint,revision:Number(row.revision)};});}
+ commit(id,{session,checkpoint},expectedRevision){const encoded=validateSnapshot(id,session,checkpoint);if(expectedRevision!==undefined&&(!Number.isSafeInteger(expectedRevision)||expectedRevision<0))throw new Error('修订版本无效');return this._tx(()=>{const row=this.db.prepare('SELECT revision FROM session_checkpoint WHERE id=?').get(id);const revision=row?Number(row.revision):0;if(expectedRevision!==undefined&&expectedRevision!==revision)throw new Error('会话版本冲突');const next=revision+1;this.db.prepare('INSERT INTO session_checkpoint(id,session_json,checkpoint_json,revision) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET session_json=excluded.session_json,checkpoint_json=excluded.checkpoint_json,revision=excluded.revision').run(id,encoded.session,encoded.checkpoint,next);return next;});}
+ delete(id){checkId(id);return this._tx(()=>this.db.prepare('DELETE FROM session_checkpoint WHERE id=?').run(id).changes>0);}
+ close(){this.db.close();}
+}
+module.exports={CheckpointStore};

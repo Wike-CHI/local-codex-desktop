@@ -1,0 +1,50 @@
+'use strict';
+(() => {
+  const api=window.localAI, byId=id=>document.getElementById(id), dialog=byId('capabilities-dialog'), form=byId('capabilities-form');
+  let draft=null,revision=null,credentialStatus={},credentialEdits=new Map(),modern=false,saving=false,opening=false;
+  const clearDraft=()=>{for(const input of dialog.querySelectorAll('.cap-credential input'))input.value='';draft=null;revision=null;credentialStatus={};credentialEdits.clear();modern=false;};
+  dialog.addEventListener('cancel',event=>{if(saving)event.preventDefault();});
+  dialog.addEventListener('close',()=>{if(!saving)clearDraft();});
+  const safeErrors=new Map([
+    ['能力配置版本冲突','配置已被修改，请关闭后重新打开再试。'],
+    ['代理运行或能力配置保存中，请稍后重试','代理正在运行或配置正在保存，请稍后重试。'],
+    ['MCP Bearer 凭据格式无效','Bearer 凭据格式无效，请检查后重试。'],
+    ['MCP 凭据无法加密','系统无法加密凭据，请检查当前账户的加密存储。'],
+    ['MCP 凭据不可用','无法读取已保存凭据，请检查当前账户的加密存储。'],
+    ['仅 HTTP MCP 支持凭据','当前仅支持 HTTP MCP 凭据。'],
+    ['MCP 凭据不得出现在能力配置中','请从服务地址、参数和其他配置中移除凭据。']
+  ]);
+  const safeError=error=>{const message=String(error?.message||'保存失败');if(!modern)return message;const match=/^Error invoking remote method 'capabilities:draft-save': Error: ([^\r\n]+)$/.exec(message);const key=match?match[1]:message;return safeErrors.get(key)||'保存失败，请检查凭据或设置后重试。';};
+  const msg=text=>{byId('capabilities-error').textContent=text||'';};
+  const pathOf=value=>typeof value==='string'?value:(value?.path||'');
+  const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;};
+  function empty(list,text){if(!list.childNodes.length)list.append(el('div','cap-empty',text));}
+  function check(checked,change,label){const n=document.createElement('input');n.type='checkbox';n.checked=checked;n.setAttribute('aria-label',label);n.addEventListener('change',()=>change(n.checked));return n;}
+  function button(label,action){const n=el('button','secondary',label);n.type='button';n.addEventListener('click',action);return n;}
+  function render(){
+    byId('cap-mcp-auth-help').hidden=!modern;
+    const skills=byId('cap-skill-list');skills.replaceChildren();
+    draft.skills.forEach((item,index)=>{const row=el('div','cap-item'), name=el('span',null,item.path);name.title=item.path;row.append(name,check(item.enabled,v=>{item.enabled=v;},'启用技能'),button('移除',()=>{draft.skills.splice(index,1);render();}));skills.append(row);});empty(skills,'尚未选择技能');
+    const servers=byId('cap-mcp-list');servers.replaceChildren();
+    draft.mcpServers.forEach((item,index)=>{const row=el('div','cap-item'), name=el('span',null,`${item.name} · ${item.url || `${item.command} ${JSON.stringify(item.args)}`}${Array.isArray(item.enabledTools)?` · 已选择 ${item.enabledTools.length} 个工具`:''}`);if(Array.isArray(item.enabledTools))name.title=`已选择的工具：${item.enabledTools.join('、')}`;row.append(name,check(item.enabled,v=>{item.enabled=v;},'启用 MCP 服务'));if(modern&&item.url){const wrap=el('div','cap-credential');const status=el('span',null,credentialEdits.get(item)?.action==='clear'?'待清除':credentialEdits.get(item)?.action==='replace'?'待更新':credentialStatus[item.instanceId]?'已设置凭据':'未设置凭据');const input=document.createElement('input');input.type='password';input.autocomplete='new-password';input.placeholder='留空保留现有凭据';input.setAttribute('aria-label',`${item.name} Bearer 密钥`);input.value=credentialEdits.get(item)?.value||'';input.addEventListener('input',()=>{if(input.value){credentialEdits.set(item,{action:'replace',value:input.value});status.textContent='待更新';}else{credentialEdits.delete(item);status.textContent=credentialStatus[item.instanceId]?'已设置凭据':'未设置凭据';}});const clear=button('清除凭据',()=>{input.value='';credentialEdits.set(item,{action:'clear'});status.textContent='待清除';});wrap.append(status,input,clear);row.append(wrap);}row.append(button('删除',()=>{credentialEdits.delete(item);draft.mcpServers.splice(index,1);render();}));servers.append(row);});empty(servers,'尚未添加 MCP 服务');
+    const roles=byId('cap-role-list');roles.replaceChildren();
+    draft.teamRoles.forEach((item,index)=>{const wrapper=el('div','cap-role-row');const name=document.createElement('input');name.value=item.name;name.placeholder='角色名称';name.setAttribute('aria-label','角色名称');name.addEventListener('input',()=>{item.name=name.value;});const model=document.createElement('input');model.value=item.model||'';model.placeholder='本地模型 ID（可选）';model.setAttribute('aria-label','角色模型');model.addEventListener('input',()=>{item.model=model.value;});const description=document.createElement('textarea');description.value=item.description;description.placeholder='职责描述';description.setAttribute('aria-label','职责描述');description.addEventListener('input',()=>{item.description=description.value;});wrapper.append(name,model,description,button('删除角色',()=>{draft.teamRoles.splice(index,1);render();}));roles.append(wrapper);});empty(roles,'尚未定义角色');
+  }
+  byId('capabilities-open').addEventListener('click',async()=>{if(opening||saving||dialog.open)return;opening=true;try{let settings;try{const data=await api.getCapabilitiesDraft();settings=data.config;revision=data.revision;credentialStatus=data.hasCredential||{};modern=true;}catch(error){if(!/No handler registered for ['\"]?capabilities:draft-get/i.test(String(error?.message||error)))throw error;settings=await api.getCapabilities();modern=false;}draft={browserEnabled:!!settings.browserEnabled,browserOrigin:settings.browserOrigin||'',cliEnabled:!!settings.cliEnabled,teamEnabled:!!settings.teamEnabled,skills:Array.isArray(settings.skills)?settings.skills.map(x=>({...x})):[],mcpServers:Array.isArray(settings.mcpServers)?settings.mcpServers.map(x=>({...x,...(Array.isArray(x.args)?{args:[...x.args]}:{})})):[],teamRoles:Array.isArray(settings.teamRoles)?settings.teamRoles.map(x=>({...x})):[]};for(const key of ['browserEnabled','cliEnabled','teamEnabled'])form.elements[key].checked=draft[key];form.elements.browserOrigin.value=draft.browserOrigin;msg('');render();dialog.showModal();}catch(e){msg(e.message||String(e));if(!dialog.open)dialog.showModal();}finally{opening=false;}});
+  for(const id of ['capabilities-close','capabilities-cancel'])byId(id).addEventListener('click',()=>{if(!saving)dialog.close();});
+  byId('cap-skill-add').addEventListener('click',async()=>{try{const file=pathOf(await api.chooseSkill());if(file&&!draft.skills.some(x=>x.path===file)){draft.skills.push({path:file,enabled:false});render();}}catch(e){msg(e.message||String(e));}});
+  byId('cap-mcp-choose').addEventListener('click',async()=>{try{const file=pathOf(await api.chooseMcpExecutable());if(file)byId('cap-mcp-command').value=file;}catch(e){msg(e.message||String(e));}});
+  const transport=byId('cap-mcp-transport');
+  function renderTransport(){const remote=transport.value==='http';byId('cap-mcp-url-field').hidden=!remote;byId('cap-mcp-command-field').hidden=remote;byId('cap-mcp-args-field').hidden=remote;}
+  transport.addEventListener('change',renderTransport);renderTransport();
+  byId('cap-mcp-add').addEventListener('click',()=>{try{
+    const name=byId('cap-mcp-name').value.trim();if(!name)throw new Error('请填写服务名称');if(draft.mcpServers.some(x=>x.name.toLowerCase()===name.toLowerCase()))throw new Error('服务名称已存在');let entry;
+    if(transport.value==='http'){const raw=byId('cap-mcp-url').value.trim();let url;try{url=new URL(raw);}catch{throw new Error('请输入有效的服务地址');}const loopback=['localhost','127.0.0.1','[::1]'].includes(url.hostname);if((url.protocol!=='https:'&&!(url.protocol==='http:'&&loopback))||url.username||url.password||url.search||url.hash)throw new Error('远程服务必须使用 HTTPS，地址不能包含凭据、查询参数或片段');entry={name,url:raw,enabled:false};}
+    else{const command=byId('cap-mcp-command').value.trim(),args=JSON.parse(byId('cap-mcp-args').value);if(!command||!Array.isArray(args)||!args.every(x=>typeof x==='string'))throw new Error('请选择程序并输入 JSON 字符串数组');entry={name,command,args,enabled:false};}
+    draft.mcpServers.push(entry);byId('cap-mcp-name').value='';byId('cap-mcp-command').value='';byId('cap-mcp-url').value='';byId('cap-mcp-args').value='[]';msg('');render();
+  }catch(e){msg(e.message||String(e));}});
+  byId('cap-role-add').addEventListener('click',()=>{const name=byId('cap-role-name').value.trim(),description=byId('cap-role-description').value.trim(),model=byId('cap-role-model').value.trim();if(!name||!description)return msg('请填写角色名称和职责描述');if(draft.teamRoles.some(x=>x.name===name))return msg('角色名称已存在');draft.teamRoles.push({name,description,model});byId('cap-role-name').value='';byId('cap-role-description').value='';byId('cap-role-model').value='';msg('');render();});
+  form.addEventListener('submit',async event=>{event.preventDefault();if(!draft||saving)return;try{for(const key of ['browserEnabled','cliEnabled','teamEnabled'])draft[key]=form.elements[key].checked;draft.browserOrigin=form.elements.browserOrigin.value.trim();if(draft.browserEnabled&&!draft.browserOrigin)throw new Error('启用浏览器前请指定本机来源和端口');saving=true;form.inert=true;const credentials={};for(const item of draft.mcpServers){const op=credentialEdits.get(item);if(op)credentials[item.name]={...op};}if(modern)await api.saveCapabilitiesDraft({expectedRevision:revision,config:draft,credentials});else await api.saveCapabilities(draft);saving=false;form.inert=false;dialog.close();}catch(e){saving=false;form.inert=false;msg(safeError(e));}});
+  const preset=byId('local-service-preset');preset.addEventListener('change',()=>{const url=({lmstudio:'http://127.0.0.1:1235/v1',ollama:'http://127.0.0.1:11434/v1'})[preset.value];if(url){const form=document.getElementById('settings-form');form.elements.baseUrl.value=url;form.elements.providerMode.value='local';form.elements.providerMode.dispatchEvent(new Event('change'));}});
+  for(const id of ['settings-open','settings-shortcut'])byId(id).addEventListener('click',()=>{const url=document.getElementById('settings-form').elements.baseUrl.value;preset.value=url==='http://127.0.0.1:1235/v1'?'lmstudio':url==='http://127.0.0.1:11434/v1'?'ollama':'';});
+})();

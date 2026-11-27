@@ -1,0 +1,56 @@
+'use strict';
+const {_electron:electron}=require('playwright-core');
+const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),http=require('node:http'),assert=require('node:assert/strict'),crypto=require('node:crypto');
+
+(async()=>{
+  const root=fs.mkdtempSync(path.join(process.cwd(),'.max-ui-test-'));
+  const data=path.join(root,'data'),base=path.join(root,'projects'),global=path.join(root,'global');
+  fs.mkdirSync(data);fs.mkdirSync(base);fs.mkdirSync(global);fs.writeFileSync(path.join(global,'outside.txt'),'outside');
+  let calls=0;const requests=[];const server=http.createServer(async(req,res)=>{
+    if(req.url==='/v1/models'){res.writeHead(200,{'content-type':'application/json'});return res.end(JSON.stringify({data:[{id:'mock'}]}));}
+    if(req.url==='/v1/responses'){let body='';for await(const chunk of req)body+=chunk;requests.push(JSON.parse(body));calls++;const id='r'+calls;const incomplete=calls===3;if(calls===4)await new Promise(resolve=>setTimeout(resolve,1500));const events=[{type:'response.created',response:{id}},{type:'response.output_item.done',item:{type:'message',role:'assistant',id:'m'+calls,content:[{type:'output_text',text:'模拟执行结果 '+calls}]}},{type:'response.completed',response:{id,...(incomplete?{status:'incomplete',incomplete_details:{reason:'max_output_tokens'}}:{}),usage:{input_tokens:1,output_tokens:1,total_tokens:2}}}];res.writeHead(200,{'content-type':'text/event-stream'});for(const e of events)res.write('event: '+e.type+'\n'+'data: '+JSON.stringify(e)+'\n\n');return res.end();}
+    res.writeHead(404).end();
+  });await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const settings={workspace:global,workspaceExplicit:true,baseUrl:`http://127.0.0.1:${server.address().port}/v1`,model:'mock',mode:'codex',sandbox:'read-only'};
+  fs.writeFileSync(path.join(data,'settings.json'),JSON.stringify(settings));
+  const exe=require('../src/runtime-paths.cjs').electronPath();let app;
+  const launch=async dir=>{const instance=await electron.launch({executablePath:exe,args:['.',`--user-data-dir=${dir}`]});await instance.evaluate(({dialog},chosen)=>{dialog.showOpenDialog=async()=>({canceled:false,filePaths:[chosen]});},base);return instance;};
+  try{
+    app=await launch(data);let page=await app.firstWindow();const errors=[];page.on('pageerror',e=>errors.push(e.message));
+    await page.waitForFunction(()=>document.readyState==='complete'&&window.taskUI);
+    await page.click('#task-create-open');await page.fill('#task-goal','检查示例任务');await page.fill('#task-criteria','用户验收说明');await page.fill('#task-rules','worker_ok');await page.click('#task-directory-choose');await page.click('#task-submit');
+    await page.waitForFunction(()=>!document.querySelector('#task-dialog').open);await page.waitForFunction(()=>document.querySelector('#task-summary-goal').textContent==='检查示例任务');
+    let tasks=await page.evaluate(()=>window.localAI.listTasks());assert.equal(tasks.length,1);const task=tasks[0];assert.equal(task.status,'ready');assert.equal(path.dirname(task.workspace),fs.realpathSync.native(base));
+    const session=await page.evaluate(id=>window.localAI.getSession(id),task.sessionId);assert.equal(session.taskId,task.id);assert.equal(session.workspace,task.workspace);
+    await assert.rejects(page.evaluate(({f,id})=>window.localAI.readWorkspaceFile(f,id),{f:path.join(global,'outside.txt'),id:task.sessionId}),/只能访问当前工作区/);
+    await page.fill('#prompt','第一轮任务');await page.click('#send');try{await page.waitForFunction(()=>document.querySelector('#messages').textContent.includes('模拟执行结果 1'),null,{timeout:15000});}catch(e){console.error('状态诊断',JSON.stringify({toast:await page.locator('#toast').innerText(),messages:await page.locator('#messages').innerText(),tasks:await page.evaluate(()=>window.localAI.listTasks()),calls}));throw e;}await page.waitForSelector('#stop',{state:'hidden'});assert.equal((await page.evaluate(()=>window.localAI.listTasks()))[0].status,'running');
+    await page.fill('#prompt','第二轮任务');await page.click('#send');try{await page.waitForFunction(()=>document.querySelector('#messages').textContent.includes('模拟执行结果 2'),null,{timeout:15000});}catch(e){console.error('第二轮诊断',JSON.stringify({toast:await page.locator('#toast').innerText(),messages:await page.locator('#messages').innerText(),tasks:await page.evaluate(()=>window.localAI.listTasks()),calls}));throw e;}await page.waitForSelector('#stop',{state:'hidden'});assert.equal((await page.evaluate(()=>window.localAI.listTasks()))[0].status,'running');
+    assert.equal(calls,2,'线程恢复回退不得重复发送本轮请求');assert.match(JSON.stringify(requests[1]),/第一轮任务/);assert.match(JSON.stringify(requests[1]),/模拟执行结果 1/);
+    page.once('dialog',d=>d.accept());await page.click('#task-finish');await page.waitForFunction(()=>document.querySelector('#task-summary-status').textContent.includes('通过'),null,{timeout:15000});
+    tasks=await page.evaluate(()=>window.localAI.listTasks());assert.equal(tasks[0].status,'succeeded');
+    await page.click('#task-trace');await page.waitForSelector('#task-trace-dialog[open]');const trace=JSON.parse(await page.locator('#task-trace-content').innerText());assert.notEqual(trace.attempts,'未知');assert.notEqual(trace.exports,'未知');assert.equal(trace.task_id,task.id);await page.click('#task-trace-close');
+    assert.ok(fs.existsSync(path.join(data,'max-agent.sqlite3')));const aerDir=path.join(data,'aer');const exports=fs.readdirSync(aerDir).filter(name=>name.endsWith('.json'));assert.ok(exports.length>0,'真实 AER 文件未导出');assert.ok(exports.some(name=>JSON.parse(fs.readFileSync(path.join(aerDir,name),'utf8')).task_id===task.id),'导出未关联实际任务');assert.deepEqual(errors,[]);
+    await page.click('#task-create-open');await page.fill('#task-goal','截断任务');await page.fill('#task-rules','worker_ok');await page.click('#task-directory-choose');await page.click('#task-submit');await page.waitForFunction(()=>document.querySelector('#task-summary-goal').textContent==='截断任务');
+    await page.fill('#prompt','请输出截断结果');await page.click('#send');await page.waitForSelector('#stop',{state:'hidden',timeout:30000});await page.waitForFunction(()=>document.querySelector('#messages').textContent.includes('模拟执行结果 3'),null,{timeout:15000});
+    const incompleteTask=(await page.evaluate(()=>window.localAI.listTasks())).find(x=>x.goal==='截断任务');assert.equal(incompleteTask.status,'failed','截断任务必须如实标记失败');assert.ok(await page.locator('#task-finish').isDisabled(),'截断任务不能继续提交成功验收');assert.match(await page.locator('#messages').innerText(),/截断|未完成/,'截断输出应清楚标记');
+    await page.click('#task-create-open');await page.fill('#task-goal','后台任务');await page.click('#task-directory-choose');await page.click('#task-submit');await page.waitForFunction(()=>document.querySelector('#task-summary-goal').textContent==='后台任务');
+    await page.fill('#prompt','执行后台任务');await page.click('#send');await page.waitForSelector('#stop:not(.hidden)');for(let i=0;i<150&&calls<4;i++)await new Promise(resolve=>setTimeout(resolve,20));assert.equal(calls,4,'后台任务未开始');
+    await assert.rejects(page.evaluate(async()=>window.localAI.saveSettings(await window.localAI.getSettings())),/当前.*(运行|执行|回复|结束)|先停止/,'运行中不得修改连接设置');
+    const hidden=await app.evaluate(({BrowserWindow})=>{const window=BrowserWindow.getAllWindows()[0];window.close();return !window.isDestroyed()&&!window.isVisible();});assert.ok(hidden,'运行中关闭窗口应隐藏并保留进程');
+    // Hidden Chromium windows may pause requestAnimationFrame; poll DOM on a timer.
+    await page.waitForFunction(()=>document.querySelector('#messages').textContent.includes('模拟执行结果 4'),null,{timeout:20000,polling:200});await page.waitForSelector('#stop',{state:'hidden'});assert.equal((await page.evaluate(()=>window.localAI.listTasks())).find(x=>x.goal==='后台任务').status,'running');
+    await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].show());
+    const backgroundTask=(await page.evaluate(()=>window.localAI.listTasks())).find(x=>x.goal==='后台任务');
+    await page.click('#task-create-open');await page.fill('#task-goal','依赖后台任务');await page.selectOption('#task-dependencies',[backgroundTask.id]);await page.check('[name=autoRun]');await page.click('#task-directory-choose');await page.click('#task-submit');await page.waitForFunction(()=>document.querySelector('#task-summary-goal').textContent==='依赖后台任务');
+    const dependent=(await page.evaluate(()=>window.localAI.listTasks())).find(x=>x.goal==='依赖后台任务');assert.equal(dependent.status,'blocked');assert.deepEqual(dependent.dependencies,[backgroundTask.id]);
+    await page.locator('#task-list .task-item').filter({has:page.getByText('后台任务',{exact:true})}).click();await page.waitForFunction(()=>document.querySelector('#task-summary-goal').textContent==='后台任务');page.once('dialog',d=>d.accept());await page.click('#task-finish');await page.waitForFunction(()=>document.querySelector('#task-summary-status').textContent.includes('通过'),null,{timeout:15000});
+    let autoStatus='';for(let i=0;i<150&&autoStatus!=='succeeded';i++){autoStatus=(await page.evaluate(()=>window.localAI.listTasks())).find(x=>x.id===dependent.id)?.status; if(autoStatus!=='succeeded')await new Promise(resolve=>setTimeout(resolve,200));}assert.equal(autoStatus,'succeeded','依赖任务应自动完成并由内核核验');assert.equal(calls,5,'依赖任务应由桌面自动执行一次并核验');
+    await app.close();app=null;app=await launch(data);page=await app.firstWindow();await page.waitForFunction(()=>document.querySelector('#task-list').textContent.includes('检查示例任务'));tasks=await page.evaluate(()=>window.localAI.listTasks());assert.equal(tasks.find(x=>x.id===task.id).status,'succeeded');assert.notEqual(tasks.find(x=>x.id===incompleteTask.id).status,'succeeded');await app.close();app=null;
+    const legacyDir=path.join(root,'legacy');fs.mkdirSync(legacyDir);fs.writeFileSync(path.join(legacyDir,'settings.json'),JSON.stringify(settings));const oldId=crypto.randomUUID(),sessionId=crypto.randomUUID(),now=new Date().toISOString();
+    const legacy=[{id:oldId,goal:'历史任务',criteria:'人工检查',workspace:base,sessionId,status:'verified',createdAt:now,updatedAt:now,events:[]}];
+    fs.writeFileSync(path.join(legacyDir,'tasks.json'),JSON.stringify(legacy));fs.writeFileSync(path.join(legacyDir,'sessions.json'),JSON.stringify([{id:sessionId,title:'历史任务',createdAt:now,updatedAt:now,messages:[],threadId:null,taskId:oldId,workspace:base,workspaceExplicit:true}]));
+    app=await launch(legacyDir);page=await app.firstWindow();await page.waitForFunction(()=>document.querySelector('#task-list').textContent.includes('历史任务'));let imported=await page.evaluate(()=>window.localAI.listTasks());assert.equal(imported.length,1);assert.equal(imported[0].legacyStatus,'verified');assert.notEqual(imported[0].id,oldId);await app.close();app=null;
+    app=await launch(legacyDir);page=await app.firstWindow();imported=await page.evaluate(()=>window.localAI.listTasks());assert.equal(imported.length,1);assert.deepEqual(JSON.parse(fs.readFileSync(path.join(legacyDir,'tasks.json'),'utf8')),legacy);
+    console.log('真实 MAX 内核：双轮执行、验收、AER、工作区隔离、重启与历史迁移通过');
+  }finally{if(app)await app.close();await new Promise(resolve=>server.close(resolve));try{fs.rmSync(root,{recursive:true,force:true});}catch{}}
+})().catch(error=>{console.error(error);process.exitCode=1});

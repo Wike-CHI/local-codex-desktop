@@ -1,0 +1,21 @@
+'use strict';
+const {test}=require('node:test'),assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs'),path=require('node:path');
+test('detached composition propagates to xterm, oversized commits report errors, and AltGraph routes only trusted text',async()=>{
+ const handlers={},calls=[],events=[],target={isConnected:true},container={contains:x=>x===target};let api,load;
+ const document={addEventListener:(name,fn)=>{handlers[name]=fn},querySelector:()=>target,getElementById:id=>id==='terminal'?container:null};
+ const ipcRenderer={on(){},invoke:(name,payload)=>{calls.push({name,payload});return Promise.resolve();}};
+ const window={addEventListener:(name,fn)=>{if(name==='load')load=fn}};
+ vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../src/detached-terminal-preload.cjs'),'utf8'),{require:()=>({ipcRenderer,contextBridge:{exposeInMainWorld:(_,v)=>{api=v}}}),document,window,Set,Number,String,Error,Promise,TextEncoder});
+ api.onEvent(e=>events.push(e));await load();const event=(extra={})=>({isTrusted:true,target,preventDefault(){},stopImmediatePropagation(){},...extra});
+ handlers.compositionstart(event());handlers.beforeinput(event({inputType:'insertText',data:'中文',isComposing:false,timeStamp:99}));
+ let stopped=false,prevented=false;handlers.compositionend(event({data:'中文',timeStamp:100,preventDefault(){prevented=true},stopImmediatePropagation(){stopped=true}}));assert.equal(stopped,false);assert.equal(prevented,false);
+ handlers.beforeinput(event({inputType:'insertText',data:'中文',isComposing:false,timeStamp:101}));handlers.compositionend(event({data:'x'.repeat(65537),timeStamp:200}));assert.match(events.at(-1).message,/分段输入/);
+ let altPrevented=false;handlers.keydown(event({key:'@',ctrlKey:true,altKey:true,getModifierState:k=>k==='AltGraph',preventDefault(){altPrevented=true}}));assert.equal(altPrevented,true);
+ handlers.keydown(event({key:'Dead',ctrlKey:true,altKey:true,getModifierState:()=>true}));handlers.keydown(event({isTrusted:false,key:'@',ctrlKey:true,altKey:true,getModifierState:()=>true}));
+ handlers.paste(event({clipboardData:{getData:()=> 'a\r\nb\nc\rd'}}));
+ handlers.paste(event({clipboardData:{getData:()=> '汉'.repeat(21846)}}));assert.match(events.at(-1).message,/64 KiB/);
+ handlers.beforeinput(event({inputType:'insertText',data:'😀'.repeat(16385),isComposing:false,timeStamp:300}));assert.match(events.at(-1).message,/64 KiB/);
+ handlers.compositionend(event({data:'汉'.repeat(21846),timeStamp:400}));assert.match(events.at(-1).message,/64 KiB/);
+ handlers.paste(event({clipboardData:{getData:()=> '😀'.repeat(16384)}}));
+ assert.deepEqual(calls.filter(x=>['detached-terminal:write','detached-terminal:paste'].includes(x.name)).map(x=>x.payload.data),['中文','@','a\rb\rc\rd','😀'.repeat(16384)]);
+});
